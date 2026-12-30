@@ -238,6 +238,33 @@ local function CooldownLeft(bag, slot, equipSlot)
     return 0, 0
 end
 
+-- Seconds left on the global cooldown, read from your spellbook, because the
+-- game doesn't reliably show it on bag items. The global cooldown puts the same
+-- short cooldown on many spells at once, so two that match are needed: a wand's
+-- Shoot can be that short on its own.
+local function GcdLeft()
+    local total = 0
+    for t = 1, GetNumSpellTabs() do
+        local _, _, _, n = GetSpellTabInfo(t)
+        total = total + (n or 0)
+    end
+    local now, seen = GetTime(), nil
+    for i = 1, total do
+        local start, duration = GetSpellCooldown(i, BOOKTYPE_SPELL or "spell")
+        if start and duration and start > 0 and duration > 0 and duration <= 1.5 then
+            local left = start + duration - now
+            if left > 0 then
+                if seen and math.abs(seen - left) < 0.01 then return left end
+                seen = seen or left
+            end
+        end
+    end
+    return 0
+end
+
+local gcdUntil = 0          -- for greying the buttons; presses call GcdLeft()
+local gcdShown = false
+
 -- One entry per distinct item. byName is keyed by lower-case item name.
 -- True if the item in this equipment slot has a "Use:" effect.
 local function TrinketHasUse(slot)
@@ -1191,7 +1218,7 @@ local function TintFlyout(u, state)
             if b.entry and b.entry.missing then
                 PaintIcon(b.icon, "locked")      -- not in your bags
             elseif state == "normal" and b.entry
-                and ((b.entry.cd or 0) > 0 or (b.entry.gcd or 0) > 0) then
+                and ((b.entry.cd or 0) > 0 or (b.entry.gcd or 0) > 0 or GetTime() < gcdUntil) then
                 PaintIcon(b.icon, "locked")      -- on cooldown or GCD: grey
             else
                 PaintIcon(b.icon, state)
@@ -1360,7 +1387,7 @@ local function ApplyVisual(u)
     if state == "normal" and u.shown and (u.shown.cd or 0) > 0 then
         PaintIcon(u.icon, "locked")
         u.lockText:SetText(string.format("%d", math.ceil(u.shown.cd)))
-    elseif state == "normal" and u.shown and (u.shown.gcd or 0) > 0 then
+    elseif state == "normal" and u.shown and ((u.shown.gcd or 0) > 0 or GetTime() < gcdUntil) then
         PaintIcon(u.icon, "locked")      -- global cooldown: grey, no number
     end
 
@@ -1434,6 +1461,7 @@ end
 
 local function UnitEat(u)
     if not u.active then return end
+    if GcdLeft() > 0 then return end      -- global cooldown: ignore quietly
     if not CanUse(u) then return end
 
     Refresh(u)
@@ -1470,7 +1498,7 @@ end
 
 local function EatFlyoutItem(u, entry)
     -- On the global cooldown: ignore the click and leave the flyout open.
-    if entry and (entry.gcd or 0) > 0 then return end
+    if GcdLeft() > 0 or (entry and (entry.gcd or 0) > 0) then return end
     if entry and entry.missing then return end   -- not in your bags
     u.flyout:Hide()
     if not entry then return end
@@ -3342,6 +3370,12 @@ driver:SetScript("OnUpdate", function()
         ApplyCombatVisibility()
         for i = 1, n do ApplyVisual(allUnits[i]) end
     end
+    -- Grey the buttons for the length of the global cooldown.
+    local g = now < gcdUntil
+    if g ~= gcdShown then
+        gcdShown = g
+        for i = 1, n do ApplyVisual(allUnits[i]) end
+    end
     -- Each bar has its own lock: re-skin it when it starts/ends, count it down.
     for i = 1, n do
         local u = allUnits[i]
@@ -3399,6 +3433,7 @@ driver:RegisterEvent("PLAYER_ENTERING_WORLD")
 driver:RegisterEvent("PLAYER_REGEN_DISABLED")
 driver:RegisterEvent("PLAYER_REGEN_ENABLED")
 driver:RegisterEvent("BAG_UPDATE")
+driver:RegisterEvent("SPELL_UPDATE_COOLDOWN")
 driver:RegisterEvent("MERCHANT_SHOW")
 driver:RegisterEvent("MERCHANT_CLOSED")
 driver:RegisterEvent("BANKFRAME_OPENED")
@@ -3476,6 +3511,8 @@ driver:SetScript("OnEvent", function()
         dirty = true
     elseif event == "UPDATE_BINDINGS" then
         RefreshKeyLabels()
+    elseif event == "SPELL_UPDATE_COOLDOWN" then
+        gcdUntil = GetTime() + GcdLeft()
     elseif event == "MERCHANT_SHOW" then
         shopOpen.merchant = true
     elseif event == "MERCHANT_CLOSED" then
