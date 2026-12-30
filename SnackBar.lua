@@ -1388,8 +1388,15 @@ local function UseEntry(u, entry)
         UseInventoryItem(entry.equip)
     else
         -- Bandages go on yourself (not your target) if that option is on.
-        local onSelf = SnackBarDB and SnackBarDB.bandageSelf and IsBandage(entry.name)
+        local bandage = IsBandage(entry.name)
+        local onSelf = bandage and SnackBarDB and SnackBarDB.bandageSelf
         UseContainerItem(entry.bag, entry.slot, onSelf and 1 or nil)
+        -- With an enemy (or nobody) targeted the game doesn't start the bandage,
+        -- it waits for you to click someone. Answer "me" ourselves. The health
+        -- bar always does this, because it picks by the health you are missing.
+        if (onSelf or (bandage and u.kind == "health")) and SpellIsTargeting() then
+            SpellTargetUnit("player")
+        end
     end
     if entry.name then
         lastUsed, lastUsedAt = string.lower(entry.name), GetTime()
