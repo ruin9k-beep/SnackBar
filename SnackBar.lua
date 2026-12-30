@@ -74,6 +74,7 @@ local DIALOG_BACKDROP = {
 
 local dirty = true            -- bags need rescanning
 local combatFlag = false
+local shopOpen = {}           -- merchant / bank open, from their events
 local retries = 0             -- retries after unready tooltips
 local recheckAt               -- GetTime() at which to rescan again (or nil)
 local loginChecked = false
@@ -151,8 +152,9 @@ local function ScanItem(bag, slot)
 
                 if string.find(l, "restores") or string.find(l, "regenerat") then
                     -- Flat amounts: "Restores 835 health", "835 mana"
-                    local _, _, h = string.find(l, "restores ([%d,]+) health")
-                    local _, _, m = string.find(l, "([%d,]+) mana")
+                    -- (some have decimals: "Restores 151.2 mana").
+                    local _, _, h = string.find(l, "restores ([%d,%.]+) health")
+                    local _, _, m = string.find(l, "([%d,%.]+) mana")
                     info.health = Num(h)
                     info.mana = Num(m)
 
@@ -564,8 +566,22 @@ local function ServiceLearn(now)
     for k in pairs(PlayerBuffs()) do
         if not p.before[k] and not RESTORE_BUFFS[k] then table.insert(found, k) end
     end
-    if table.getn(found) > 0 then
-        if not SnackBarDB.itemBuffs then SnackBarDB.itemBuffs = {} end
+    if not SnackBarDB.itemBuffs then SnackBarDB.itemBuffs = {} end
+    local saved = SnackBarDB.itemBuffs[p.name]
+    if saved then
+        -- Already learned. Someone else's buff may have landed at the same
+        -- moment back then, so drop whatever this use didn't give.
+        if now - p.t0 <= 3 then
+            p.check = now + 0.5
+            return
+        end
+        local have, keep = PlayerBuffs(), {}
+        for i = 1, table.getn(saved) do
+            if p.before[saved[i]] or have[saved[i]] then table.insert(keep, saved[i]) end
+        end
+        SnackBarDB.itemBuffs[p.name] = table.getn(keep) > 0 and keep or nil
+        pendingLearn = nil
+    elseif table.getn(found) > 0 then
         SnackBarDB.itemBuffs[p.name] = found
         pendingLearn = nil
     elseif now - p.t0 > 3 then
@@ -736,9 +752,10 @@ local function ParseRestore(clause, info, heals)
     end
 end
 
--- Health an item takes from you: "Drains 600 to 1000 life". Returns average, maximum.
+-- Health an item takes from you: "Drains 600 to 1000 life" or "at the cost of
+-- 600 to 1000 life". Returns average, maximum.
 local function SelfCost(t)
-    local words = { "drain", "costs", "lose", "sacrifice" }
+    local words = { "drain", "cost", "lose", "sacrifice" }
     for i = 1, table.getn(words) do
         local _, e = string.find(t, words[i])
         if e then
@@ -801,7 +818,8 @@ end
 -- Reads an item's tooltip. Returns nil if the tooltip isn't ready yet, false
 -- if the item is not a health/mana consumable (food included), or a table:
 -- { cat = "health" | "mana" | "both", h, m (flat amounts), hpct, mpct,
---   dmg, dmgMax (health it costs you), conjured, bandage, level }
+--   dmg, dmgMax (health it costs you), conjured, bandage, level,
+--   unmet (you lack the skill or class it requires) }
 local function ScanConsumable(bag, slot)
     tip:ClearLines()
     tip:SetOwner(WorldFrame, "ANCHOR_NONE")
@@ -823,6 +841,12 @@ local function ScanConsumable(bag, slot)
             if l == "conjured item" then info.conjured = true end
             local _, _, lvl = string.find(l, "requires level (%d+)")
             if lvl then info.level = tonumber(lvl) end
+            -- The game writes a requirement you don't meet in red, such as
+            -- "Requires First Aid (225)". Level is checked separately.
+            if not lvl and (string.find(l, "^requires ") or string.find(l, "^classes:")) then
+                local red, green = fs:GetTextColor()
+                if red and green and red > 0.9 and green < 0.2 then info.unmet = true end
+            end
             if string.find(l, "^use:") then use = use .. " " .. l end
         end
     end
@@ -868,7 +892,7 @@ local function GetConsumableInfo(bag, slot, itemId)
         c = ScanConsumable(bag, slot)
         if c == nil then
             scanIncomplete = true
-        else
+        elseif not (c and c.unmet) then     -- unmet: look again, skill can go up
             cache[key] = c
         end
     end
@@ -928,7 +952,7 @@ local function ScanItemBar(u, inv)
     for i = 1, table.getn(inv.items) do
         local e = inv.items[i]
         local info = GetConsumableInfo(e.bag, e.slot, e.id)
-        if info and info.cat == kind and info.level <= plevel then
+        if info and info.cat == kind and info.level <= plevel and not info.unmet then
             local c = {}
             for k, v in pairs(e) do c[k] = v end
             c.info = info
@@ -1370,7 +1394,9 @@ local function CanUse(u)
     if GetTime() < u.lockUntil then return false end
 
     -- UseContainerItem would SELL or bank-move the item with these open.
-    if (MerchantFrame and MerchantFrame:IsVisible())
+    -- Bag addons hide the game's own bank window, so its events count too.
+    if shopOpen.merchant or shopOpen.bank
+        or (MerchantFrame and MerchantFrame:IsVisible())
         or (BankFrame and BankFrame:IsVisible()) then
         Say("Close the vendor/bank window first.")
         return false
@@ -1449,6 +1475,10 @@ local function EatFlyoutItem(u, entry)
     u.flyout:Hide()
     if not entry then return end
     if not CanUse(u) then return end
+    if (entry.cd or 0) > 0 then      -- don't lock the button for a use that can't work
+        Say((entry.name or "That item") .. " is on cooldown (" .. math.ceil(entry.cd) .. "s left).")
+        return
+    end
 
     -- Make sure the item is still where we think it is.
     local link
@@ -1648,7 +1678,10 @@ end
 
 local function PosStore(u)
     if u.cfg then return u.cfg end
-    return SnackBarDB
+    -- Unused custom slots have no cfg: they must not write over the main
+    -- button's position.
+    if u == mainUnit then return SnackBarDB end
+    return nil
 end
 
 local function SavePosition(u)
@@ -2024,11 +2057,16 @@ local function MakeSlider(name, parent, label, minV, maxV, step, fmt, y, onChang
         box:ClearFocus()
     end)
 
+    local lastSet
     local function setter(v)
         syncing = true
+        -- Refreshing with the same value must not wipe a number being typed.
+        local typing = box:HasFocus() and v == lastSet
+        local typed = typing and box:GetText()
+        lastSet = v
         s:SetValue(v)
         syncing = false
-        box:SetText(string.format(fmt, Snap(v)))
+        box:SetText(typed or string.format(fmt, Snap(v)))
     end
 
     return s, box, setter
@@ -2114,6 +2152,10 @@ local function MakeKeyCapture(name, parent, getAction)
 
     local capturing = false
 
+    -- Modifier presses seen while capturing (cleared when released).
+    local held = {}
+    local lone      -- name of a modifier pressed and not yet released alone
+
     -- Keys are caught by a transparent full-screen frame (like the game's own
     -- Key Bindings window), which also stops clicks reaching the UI meanwhile.
     local cap = CreateFrame("Frame", name .. "Capture", UIParent)
@@ -2144,6 +2186,8 @@ local function MakeKeyCapture(name, parent, getAction)
 
     function b.Stop()
         capturing = false
+        held.shift, held.ctrl, held.alt = nil, nil, nil   -- releases aren't seen from here on
+        lone = nil
         cap:EnableKeyboard(false)
         cap:Hide()
         b.Refresh()
@@ -2169,10 +2213,6 @@ local function MakeKeyCapture(name, parent, getAction)
             b.Refresh()
         end
     end)
-
-    -- Modifier presses seen while capturing (cleared when released).
-    local held = {}
-    local lone      -- name of a modifier pressed and not yet released alone
 
     -- Bind a key or mouse button, with whatever modifiers are held.
     local function Commit(key)
@@ -2347,7 +2387,11 @@ function RefreshCustomWindow(inv)
     cw.emptyHint:Hide()
     cw.panel:Show()
 
-    cw.nameBox:SetText(cfg.name or "")
+    -- Bag and health events land here too: leave a name being typed alone.
+    if cw.nameCfg ~= cfg or not cw.nameBox:HasFocus() then
+        cw.nameCfg = cfg
+        cw.nameBox:SetText(cfg.name or "")
+    end
     cw.cbShown:SetChecked(cfg.shown ~= false and 1 or nil)
     cw.cbFlyout:SetChecked((not cfg.noFlyout) and 1 or nil)
     cw.cbNoCombat:SetChecked(cfg.noCombat and 1 or nil)
@@ -2386,6 +2430,13 @@ local function ConfigChanged()
     if cw.keyBtn then cw.keyBtn.Stop() end    -- cancel any half-finished capture
     BindCustomUnits()
     RefreshAll()
+end
+
+-- Finish typing before another button is selected, so the text goes to the
+-- button it was typed for.
+local function EndTyping()
+    if cw.nameBox then cw.nameBox:ClearFocus() end
+    if cw.lockBox then cw.lockBox:ClearFocus() end
 end
 
 local function BuildCustomWindow()
@@ -2433,6 +2484,7 @@ local function BuildCustomWindow()
         row.text:SetWidth(124)
         row.text:SetJustifyH("LEFT")
         row:SetScript("OnClick", function()
+            EndTyping()
             cw.selected = idx
             if cw.keyBtn then cw.keyBtn.Stop() end
             RefreshCustomWindow()
@@ -2443,6 +2495,7 @@ local function BuildCustomWindow()
     local newBtn = MakeSmallButton("SnackBarCustomNew", f, "New", 64, 22)
     newBtn:SetPoint("TOPLEFT", f, "TOPLEFT", 24, -224)
     newBtn:SetScript("OnClick", function()
+        EndTyping()
         local buttons = Buttons()
         if table.getn(buttons) >= MAX_CUSTOM then
             Say("You can have at most " .. MAX_CUSTOM .. " custom buttons.")
@@ -2460,6 +2513,7 @@ local function BuildCustomWindow()
     local delBtn = MakeSmallButton("SnackBarCustomDelete", f, "Delete", 64, 22)
     delBtn:SetPoint("LEFT", newBtn, "RIGHT", 8, 0)
     delBtn:SetScript("OnClick", function()
+        EndTyping()
         local buttons = Buttons()
         if buttons[cw.selected] then
             local removed, total = cw.selected, table.getn(buttons)
@@ -2501,6 +2555,7 @@ local function BuildCustomWindow()
         if not cfg then return end
         local t = Trim(nameBox:GetText() or "")
         if t ~= "" then cfg.name = t end
+        nameBox:SetText(cfg.name or "")
         RefreshCustomWindow()
     end
     nameBox:SetScript("OnEnterPressed", function()
@@ -2554,13 +2609,14 @@ local function BuildCustomWindow()
     rebuffHint:SetPoint("TOPLEFT", panel, "TOPLEFT", RX + 22, -196)
     rebuffHint:SetText("Each item's buff is learned the first time you use it.")
 
-    local _, _, setBarLock = MakeSlider("SnackBarCustomLock", panel,
+    local _, lockBox, setBarLock = MakeSlider("SnackBarCustomLock", panel,
         "Lock after use (sec)", LOCK_MIN, LOCK_MAX, 0.1, "%.1f", -224,
         function(v)
             local cfg = SelectedCfg()
             if cfg then cfg.lock = v end
         end, RX)
     cw.setLock = setBarLock
+    cw.lockBox = lockBox
 
     cw.refreshDirs = MakeDirButtons("SnackBarCustomDir", panel, RX, -260, 128,
         function(key)
@@ -3343,6 +3399,10 @@ driver:RegisterEvent("PLAYER_ENTERING_WORLD")
 driver:RegisterEvent("PLAYER_REGEN_DISABLED")
 driver:RegisterEvent("PLAYER_REGEN_ENABLED")
 driver:RegisterEvent("BAG_UPDATE")
+driver:RegisterEvent("MERCHANT_SHOW")
+driver:RegisterEvent("MERCHANT_CLOSED")
+driver:RegisterEvent("BANKFRAME_OPENED")
+driver:RegisterEvent("BANKFRAME_CLOSED")
 driver:RegisterEvent("BAG_UPDATE_COOLDOWN")
 driver:RegisterEvent("UNIT_INVENTORY_CHANGED")      -- trinket swapped
 driver:RegisterEvent("UPDATE_BINDINGS")
@@ -3391,6 +3451,7 @@ driver:SetScript("OnEvent", function()
         dirty = true
     elseif event == "PLAYER_ENTERING_WORLD" then
         combatFlag = UnitAffectingCombat("player") and true or false
+        shopOpen.merchant, shopOpen.bank = nil, nil
         ApplyCombatVisibility()
         dirty = true
         if not loginChecked then
@@ -3415,6 +3476,14 @@ driver:SetScript("OnEvent", function()
         dirty = true
     elseif event == "UPDATE_BINDINGS" then
         RefreshKeyLabels()
+    elseif event == "MERCHANT_SHOW" then
+        shopOpen.merchant = true
+    elseif event == "MERCHANT_CLOSED" then
+        shopOpen.merchant = nil
+    elseif event == "BANKFRAME_OPENED" then
+        shopOpen.bank = true
+    elseif event == "BANKFRAME_CLOSED" then
+        shopOpen.bank = nil
     elseif event == "BAG_UPDATE" then
         dirty = true
         retries = 0
