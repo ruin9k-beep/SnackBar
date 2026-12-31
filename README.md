@@ -29,3 +29,7 @@ Copy this folder into `Interface/AddOns/` and make sure it is named `SnackBar`.
 ## Commands
 - `/sb` options, `/sb custom` custom bars, `/sb eat` eat now, `/sb rescan`, `/sb reset` positions.
 - Shift+drag any button to move it. Keybinds are under Key Bindings > SNACKBAR.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): free to use, change and share for noncommercial purposes. Selling it is not allowed.
