@@ -958,6 +958,7 @@ local function ScanItemBar(u, inv)
     local noBandages = RecentlyBandaged()
     local plevel = UnitLevel("player")
     local list = {}
+    u.bandageOff = nil
 
     -- Work out how much of this candidate would be useful, and whether the
     -- bar's rules allow it right now.
@@ -970,9 +971,13 @@ local function ScanItemBar(u, inv)
         if maxWaste and c.total - c.useful > maxWaste then ok = false end
         local paid = (c.tier == 2 or c.tier == 3)       -- potions and runes
         if paid and not combat and not cfg.potionsOoc then ok = false end
-        if c.bandage and combat and not cfg.bandageCombat then ok = false end
         if c.dmg > 0 and hp - c.dmg < minHp then ok = false end
         if c.dmg > 0 and cfg.costLast and not combat then ok = false end
+        if c.bandage and combat and not cfg.bandageCombat then
+            -- only the option is in the way: remembered so a press can say so
+            if ok and (c.cd or 0) <= 0 then u.bandageOff = true end
+            ok = false
+        end
         c.ok = ok
     end
 
@@ -1473,6 +1478,8 @@ local function UnitEat(u)
             else
                 Say("No suitable food or drink in your bags.")
             end
+        elseif u.bandageOff then
+            Say("'" .. u.cfg.name .. "': bandages are turned off in combat. Tick \"Use bandages in combat\" in /sb, Health tab.")
         elseif u.kind ~= "list" then
             Say("'" .. u.cfg.name .. "': nothing worth using right now (none in your bags, or it wouldn't help enough).")
         else
@@ -1843,7 +1850,8 @@ local function NewUnit(frameName, fallback, defX, defY)
         elseif u.shown then
             ShowEntryTip(u.shown)
             if u.kind ~= "list" and not u.shown.missing then
-                GameTooltip:AddLine("Not needed right now.", 1, 0.8, 0.4)
+                GameTooltip:AddLine(u.bandageOff and "Bandages are turned off in combat (/sb, Health tab)."
+                    or "Not needed right now.", 1, 0.8, 0.4)
             end
         elseif u.kind ~= "list" and u.kind ~= "auto" then
             GameTooltip:SetText((u.cfg and u.cfg.name) or "SnackBar")
